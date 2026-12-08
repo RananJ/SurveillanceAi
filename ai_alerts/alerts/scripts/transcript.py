@@ -168,7 +168,13 @@ def generate_transcript(alert, video_path_or_frames, duration_seconds=None):
             if source_duration and source_duration > 0
             else 1.0
         )
-        video_meta = [VideoMetadata(total_num_frames=len(frames), fps=effective_fps)]
+        video_meta = [
+            VideoMetadata(
+                total_num_frames=len(frames),
+                fps=effective_fps,
+                frames_indices=list(range(len(frames))),
+            )
+        ]
 
         # SINGLE forward pass for the entire timeline, passing the frames as videos=[[frames]]
         with _inference_lock:

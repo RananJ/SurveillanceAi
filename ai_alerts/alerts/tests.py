@@ -1,4 +1,7 @@
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+import numpy as np
+import torch
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from rest_framework import status
@@ -6,6 +9,7 @@ from rest_framework.test import APIClient
 import yaml
 
 from .models import Alert, Transcript
+from .scripts.transcript import generate_transcript
 from .serializers import AlertSerializer
 
 
@@ -63,3 +67,36 @@ class AlertApiPermissionsAndFilteringTests(TestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data["count"], 1)
         self.assertEqual(resp.data["results"][0]["id"], self.alert2.id)
+
+
+class TranscriptGenerationTests(TestCase):
+    def test_generate_transcript_passes_valid_video_metadata_and_nesting(self):
+        alert = Alert.objects.create(violations="NO-Hardhat", camera_id="Camera_1")
+        dummy_frames = [np.zeros((32, 32, 3), dtype=np.uint8) for _ in range(4)]
+
+        mock_processor = MagicMock()
+        mock_processor.apply_chat_template.return_value = "<prompt>"
+        mock_processor.return_value = MagicMock(
+            to=MagicMock(return_value={"input_ids": torch.tensor([[1, 2, 3]])})
+        )
+        mock_processor.decode.return_value = "Worker is missing a hardhat."
+
+        mock_model = MagicMock()
+        mock_model.device = torch.device("cpu")
+        mock_model.generate.return_value = torch.tensor([[1, 2, 3, 4, 5]])
+
+        with patch("alerts.scripts.transcript.load_vlm", return_value=(mock_processor, mock_model)):
+            generate_transcript(alert, dummy_frames, duration_seconds=4.0)
+
+        call_kwargs = mock_processor.call_args.kwargs
+        self.assertEqual(len(call_kwargs["videos"]), 1)
+        self.assertEqual(len(call_kwargs["videos"][0]), 1)
+        self.assertEqual(len(call_kwargs["videos"][0][0]), 4)
+
+        meta = call_kwargs["video_metadata"][0]
+        self.assertEqual(meta.total_num_frames, 4)
+        self.assertEqual(meta.frames_indices, [0, 1, 2, 3])
+        self.assertEqual(meta.timestamps, [0.0, 1.0, 2.0, 3.0])
+
+        transcript = Transcript.objects.get(alert=alert)
+        self.assertEqual(transcript.summary, "Analysis of the event shows: Worker is missing a hardhat.")
