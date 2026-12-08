@@ -19,7 +19,7 @@ Surveillance AI is a real-time safety monitoring and compliance enforcement plat
 
 | Layer | Technology |
 |---|---|
-| Web Framework | Django 5.2 (Python) |
+| Web Framework | Django 6.0.5 (Python) |
 | API Development | Django REST Framework (DRF) |
 | Database | PostgreSQL (local instance `ai_alerts_db`) |
 | Object Detection | Ultralytics YOLOv11 (custom model weights `best.pt`) |
@@ -124,8 +124,8 @@ Once a violation is detected, a 15-second cooldown is enforced. This cooldown pr
 #### 3. Asynchronous Multi-Threaded Logging
 To prevent disk writing and VLM weight loading from blocking the main webcam/video feed thread (which would freeze the live preview window and cause frame drops), a background worker thread is spawned. The thread extracts the 2-second pre-roll from the circular buffer and records the next 8 seconds of post-violation frames to compile a complete 10-second compliance clip. To ensure the recorded MP4 video is natively playable in web browsers without requiring CPU-heavy format transcoding, the video writer utilizes the H.264 ('avc1') codec with the Microsoft Media Foundation (`cv2.CAP_MSMF`) backend on Windows.
 
-#### 4. Disconnect Backup (Try-Finally)
-The camera stream loop is wrapped in a `try...finally` block. If the camera cuts off, the feed gets disconnected, or the user manually exits the script (using the `q` key or `Ctrl+C`) while a violation is being buffered, the system intercepts the exit event. The `finally` block captures any remaining frames in the active buffer and processes them synchronously before the program terminates, guaranteeing that no compliance alerts are lost.
+#### 4. Disconnect Backup (Try-Finally & Worker Drain)
+The camera stream loop is wrapped in a `try...finally` block. If the camera cuts off, the feed gets disconnected, or the user manually exits the script (`q` or `Ctrl+C`), any active recording buffer is queued and the script waits (`worker_thread.join()`) until all queued clips finish saving and generating SmolVLM transcripts before exiting.
 
 #### 5. Concurrent VLM Preloading
 To minimize processing latency after a video finishes recording, a background thread initiates the VLM weight loading pipeline (`preload_vlm_async`) concurrently while the camera is still capturing the remaining 8 seconds of the clip. A double-checked `threading.Lock` coordinates the preloader and the saver threads to prevent concurrent loads of the weights, avoiding memory duplication and CPU crashes.

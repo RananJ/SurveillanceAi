@@ -44,14 +44,9 @@ flowchart TD
 2. **Alert Triggering & Cooldown Control**:
    Once a violation is detected, a 15-second cooldown is enforced. This cooldown prevents the system from triggering duplicate, overlapping alerts for a single continuous violation, which would flood the database and safety manager dashboard.
 3. **Asynchronous Multi-Threaded Logging**:
-   To prevent disk writing and VLM weight loading from blocking the main webcam/video feed thread (which would freeze the live preview window and cause frame drops), a background worker thread is spawned. The thread extracts the 2-second pre-roll from the circular buffer and records the next 8 seconds of post-violation frames to compile a complete 10-second compliance clip. To ensure the recorded MP4 video is natively playable in web browsers without requiring CPU-heavy format transcoding, the video writer utilizes the H.264 ('avc1') codec with the Microsoft Media Foundation (`cv2.CAP_MSMF`) backend on Windows.
-
-   > **macOS / Linux Note:** The `cv2.CAP_MSMF` backend is Windows-only. On macOS or Linux, update the `VideoWriter` call in `cam.py` to remove the MSMF backend parameter (OpenCV will use FFMPEG by default):
-   > ```python
-   > out = cv2.VideoWriter(filepath, fourcc, fps, frame_size)
-   > ```
-4. **Try-Finally Disconnect Backup**:
-   The camera stream loop is wrapped in a `try...finally` block. If the camera cuts off, the feed gets disconnected, or the user manually exits the script (using the `q` key or `Ctrl+C`) while a violation is being buffered, the system intercepts the exit event. The `finally` block captures any remaining frames in the active buffer and processes them synchronously before the program terminates, guaranteeing that no compliance alerts are lost.
+   To prevent disk writing and VLM weight loading from blocking the main webcam/video feed thread (which would freeze the live preview window and cause frame drops), a dedicated non-daemon background worker consumes clips from a `queue.Queue`. The main loop captures a 2-second pre-roll from the circular buffer and records the next 8 seconds of post-violation frames to compile a complete 10-second compliance clip. On Windows, the video writer prefers the H.264 (`avc1`) codec with the Microsoft Media Foundation (`cv2.CAP_MSMF`) backend so recorded MP4 clips play natively in web browsers, with automatic fallbacks for macOS and Linux.
+4. **Try-Finally Disconnect Backup & Queue Drain**:
+   The camera stream loop is wrapped in a `try...finally` block. If the camera cuts off or the user manually exits (`q` or `Ctrl+C`), any active recording buffer is queued, and the script waits (`worker_thread.join()`) for all queued clips and SmolVLM transcripts to finish before exiting.
 5. **Concurrent VLM Preloading**:
    To minimize processing latency after a video finishes recording, a background thread initiates the VLM weight loading pipeline (`preload_vlm_async`) concurrently while the camera is still capturing the remaining 8 seconds of the clip. A double-checked `threading.Lock` coordinates the preloader and the saver threads to prevent concurrent loads of the weights, avoiding memory duplication and CPU crashes.
 6. **In-Memory Frame Transcription Pipeline**:
@@ -79,7 +74,7 @@ Because the project runs the AI models locally, the computational pipeline is op
 
 - **YOLOv11s (Small)**: Custom weights file size is **~19MB**, requiring ~0.15s per frame inference on standard modern CPUs. Can be scaled/upgraded to YOLOv11m or YOLOv11l as needed.
 - **SmolVLM2-500M-Video-Instruct**: Downloaded model cache directory on disk takes **1.8-2.0GB**. During execution, the model requires approximately **1.8GB - 2.0GB of RAM** for video inference on CPU.
-- **Total Local Footprint**: The combined system (Django, YOLOv11s, and SmolVLM2) runs comfortably on a standard local CPU machine with 8GB of RAM without requiring dedicated NVIDIA GPU accelerators.
+- **Total Local Footprint**: The combined system (Django, YOLOv11s, and SmolVLM2) runs on a standard local CPU machine (8 GB+ RAM recommended when buffering frames capped at `MAX_BUFFER_WIDTH=1280` alongside the ~1.9 GB VLM) without requiring dedicated NVIDIA GPU accelerators.
 - **Inference Latency Compensation**: Frame sampling is set to 10 frames (via `NUM_SAMPLES = 10` in `transcript.py`), cutting tensor calculation time on CPU by over 40% compared to standard 16-frame analysis.
 - **Model Scalability**:
   - _Detector_: The base architecture can be upgraded to YOLOv11m (~40MB) or YOLOv11l (~80MB) in `cam.py` if higher detection precision is required.
@@ -167,37 +162,16 @@ After installation, create the project database on all platforms:
 psql -U postgres -c "CREATE DATABASE ai_alerts_db;"
 ```
 
-### 4. Configure Database and Secret Key
+### 4. Configure Environment Variables
 
-Edit `ai_alerts/alertsite/settings.py` with your PostgreSQL credentials:
-
-```python
-SECRET_KEY = 'your_secret_key'
-
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'ai_alerts_db',
-        'USER': 'postgres',
-        'PASSWORD': 'your_postgres_password',
-        'HOST': 'localhost',
-        'PORT': '5432',
-    }
-}
-```
+Copy `.env.example` to `.env` in the repository root and update `DJANGO_SECRET_KEY` and `DB_PASSWORD` with your PostgreSQL credentials.
 
 ### 5. Install Python Dependencies
 
 Ensure Python 3.10+ is installed. With the virtual environment activated:
 
-**Windows:**
-```powershell
-pip install django djangorestframework django-extensions ultralytics opencv-python torch transformers pillow psycopg2-binary num2words
-```
-
-**macOS / Linux:**
 ```bash
-pip install django djangorestframework django-extensions ultralytics opencv-python torch transformers pillow psycopg2-binary num2words
+pip install -r requirements.txt
 ```
 
 > **Note (macOS):** If `psycopg2-binary` fails to install, you may need to install PostgreSQL headers first: `brew install libpq` and then `pip install psycopg2-binary`.
@@ -239,6 +213,13 @@ python manage.py runserver
 ```
 
 Navigate to `http://127.0.0.1:8000/` in your web browser to access the management dashboard.
+
+---
+
+## Training & Attribution
+
+- **Training script**: Run `python ai_alerts/models/model.py --data data.yaml` (auto-selects CUDA if available, otherwise CPU, and validates the newly trained `best.pt` from `results.save_dir`).
+- **Licensing & Attribution**: Uses Ultralytics YOLOv11 (AGPL-3.0) and a custom PPE dataset (CC BY 4.0).
 
 ---
 
