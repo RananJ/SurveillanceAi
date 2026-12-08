@@ -1,93 +1,166 @@
+import math
 import os
+import platform
+import queue
+import sys
+import threading
 import time
+import uuid
+from collections import deque
+from datetime import datetime
+
 import cv2
 import django
-import threading
-from datetime import datetime
-from collections import deque
-from ultralytics import YOLO
 from django.core.files import File
+from django.db import close_old_connections, connection
+from ultralytics import YOLO
 
-# --- THREADED FUNCTION: This runs in the background ---
+VIOLATION_CLASSES = {"NO-Hardhat", "NO-Safety Vest", "NO-Mask"}
+CAMERA_ID = os.environ.get("SURVEILLANCE_CAMERA_ID", "Camera_1")
+CONF_THRESHOLD = float(os.environ.get("YOLO_CONF_THRESHOLD", "0.35"))
+CONSECUTIVE_FRAMES_REQUIRED = int(os.environ.get("VIOLATION_CONSECUTIVE_FRAMES", "2"))
+MAX_BUFFER_WIDTH = int(os.environ.get("MAX_BUFFER_WIDTH", "1280"))
+PRE_ROLL_SECONDS = 2
+POST_ROLL_SECONDS = 8
+COOLDOWN_SECONDS = 15
 
 
-def save_alert_and_process(all_frames, fps, frame_size, video_dir, detected_violations):
+def _sanitize_fps(raw_fps):
+    if raw_fps is None or not math.isfinite(raw_fps) or raw_fps < 1.0 or raw_fps > 120.0:
+        return 24.0
+    return float(raw_fps)
+
+
+def _resize_for_buffer(frame, max_width=MAX_BUFFER_WIDTH):
+    height, width = frame.shape[:2]
+    if width <= max_width:
+        return frame.copy()
+    scale = max_width / float(width)
+    new_size = (max_width, max(1, int(height * scale)))
+    return cv2.resize(frame, new_size, interpolation=cv2.INTER_AREA)
+
+
+def _open_video_writer(filepath, fps, frame_size):
+    """Open a browser-compatible H.264 writer on Windows (MSMF) with cross-platform fallbacks."""
+    candidates = []
+    if platform.system() == "Windows":
+        candidates.append((cv2.CAP_MSMF, cv2.VideoWriter_fourcc(*"avc1")))
+    candidates.extend([
+        (cv2.CAP_ANY, cv2.VideoWriter_fourcc(*"avc1")),
+        (cv2.CAP_ANY, cv2.VideoWriter_fourcc(*"mp4v")),
+    ])
+
+    for backend, fourcc in candidates:
+        writer = (
+            cv2.VideoWriter(filepath, fourcc, fps, frame_size)
+            if backend == cv2.CAP_ANY
+            else cv2.VideoWriter(filepath, backend, fourcc, fps, frame_size)
+        )
+        if writer.isOpened():
+            return writer
+        writer.release()
+
+    raise RuntimeError(f"Could not open OpenCV VideoWriter for {filepath}")
+
+
+def save_alert_and_process(all_frames, fps, frame_size, video_dir, detected_violations, duration_seconds=None):
     """
-    This function runs entirely in the background. It takes the accumulated frames,
-    saves the clip directly using OpenCV, and updates the database.
+    Writes the violation clip to a temporary MP4, creates the Alert DB record,
+    generates the SmolVLM transcript, and always cleans up the temp file.
     """
-    # 1. Define filenames and save the clip using the 'avc1' (H.264) codec
-    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"violation_{timestamp_str}.mp4"
+    if not all_frames:
+        return
+
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"violation_{timestamp_str}_{uuid.uuid4().hex[:6]}.mp4"
     filepath = os.path.join(video_dir, filename)
 
-    print(f"[THREAD] Saving {len(all_frames)} frames to {filename}...")
-    fourcc = cv2.VideoWriter_fourcc(*'avc1')
-    # Use MSMF backend on Windows to write H.264 (avc1) natively and bypass FFMPEG Cisco DLL lookup
-    out = cv2.VideoWriter(filepath, cv2.CAP_MSMF, fourcc, fps, frame_size)
-    for frame in all_frames:
-        out.write(frame)
-    out.release()
-    print(f"[THREAD] Video saved: {filename}")
-
-    # 2. Save to database and generate transcript
-    from alerts.models import Alert
-    from alerts.scripts.transcript import generate_transcript
-    with open(filepath, "rb") as f:
-        alert = Alert.objects.create(
-            violations=", ".join(detected_violations),
-            camera_id="Camera_1",
-            video=File(f, name=filename)
-        )
-    print(f"[THREAD] Alert saved to database: {filename}")
-    generate_transcript(alert, all_frames)
-
-    # 3. Clean up the temporary file written by OpenCV to avoid duplication
+    close_old_connections()
     try:
-        os.remove(filepath)
-        print(f"[THREAD] Cleaned up temporary file: {filepath}")
-    except Exception as e:
-        print(f"[THREAD] Could not remove temporary file {filepath}: {e}")
+        print(f"[THREAD] Saving {len(all_frames)} frames to {filename} at {fps:.2f} FPS...")
+        out = _open_video_writer(filepath, fps, frame_size)
+        try:
+            for frame in all_frames:
+                out.write(frame)
+        finally:
+            out.release()
+        print(f"[THREAD] Video saved: {filename}")
+
+        from alerts.models import Alert
+        from alerts.scripts.transcript import generate_transcript
+
+        with open(filepath, "rb") as f:
+            alert = Alert.objects.create(
+                violations=", ".join(sorted(detected_violations)),
+                camera_id=CAMERA_ID,
+                video=File(f, name=filename),
+            )
+        print(f"[THREAD] Alert saved to database: {filename}")
+        generate_transcript(alert, all_frames, duration_seconds=duration_seconds)
+    except Exception as exc:
+        print(f"[THREAD] Failed to process alert {filename}: {exc}")
+    finally:
+        if os.path.exists(filepath):
+            try:
+                os.remove(filepath)
+                print(f"[THREAD] Cleaned up temporary file: {filepath}")
+            except Exception as e:
+                print(f"[THREAD] Could not remove temporary file {filepath}: {e}")
+        connection.close()
+
+
+def _alert_worker(alert_queue):
+    while True:
+        item = alert_queue.get()
+        if item is None:
+            alert_queue.task_done()
+            break
+        try:
+            save_alert_and_process(*item)
+        finally:
+            alert_queue.task_done()
 
 
 def run():
     # --- Django setup ---
     current_script_dir = os.path.dirname(os.path.abspath(__file__))
-    alerts_dir = os.path.dirname(current_script_dir)  # alerts directory
-    django_root = os.path.dirname(alerts_dir)  # ai_alerts directory
-    project_root = os.path.dirname(django_root)  # SurveillanceAi directory
+    alerts_dir = os.path.dirname(current_script_dir)
+    django_root = os.path.dirname(alerts_dir)
+    project_root = os.path.dirname(django_root)
+
+    if django_root not in sys.path:
+        sys.path.insert(0, django_root)
 
     VIDEO_DIR = os.path.join(alerts_dir, "violations")
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "alertsite.settings")
     django.setup()
 
-    # --- YOLO model setup (Relative lookup only to avoid absolute path exposure) ---
     MODEL_PATH = os.path.join(project_root, "ai_alerts", "models", "best.pt")
-
     print(f"[RUNSCRIPT] Loading YOLO model from: {MODEL_PATH}")
     model = YOLO(MODEL_PATH)
 
-    # --- Video capture (Check existence or use local fallback) ---
-    #video_source = os.path.join(project_root,"ai_alerts","demo_video","constructiondemo.mp4")
-    video_source=0
+    video_source = os.environ.get("VIDEO_SOURCE", "0")
+    if video_source.isdigit():
+        video_source = int(video_source)
 
     print(f"[RUNSCRIPT] Opening video source: {video_source}")
     cap = cv2.VideoCapture(video_source)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video source: {video_source}")
 
+    fps = _sanitize_fps(cap.get(cv2.CAP_PROP_FPS))
     os.makedirs(VIDEO_DIR, exist_ok=True)
 
-    # --- Frame Buffer: Continuously store the last 2 seconds of video ---
-    pre_roll_seconds = 2
-    frame_buffer = deque(maxlen=int(fps * pre_roll_seconds))
+    frame_buffer = deque(maxlen=max(1, int(fps * PRE_ROLL_SECONDS)))
+    alert_queue = queue.Queue()
+    worker_thread = threading.Thread(target=_alert_worker, args=(alert_queue,), daemon=False)
+    worker_thread.start()
 
-    # --- Alert cooldown and recording state ---
-    last_alert_time = 0
-    cooldown = 15
-    
+    last_alert_time = 0.0
+    consecutive_violation_frames = 0
     recording_buffer = None
-    recording_frames_remaining = 0
-    recording_violations = None
+    recording_violations = set()
+    recording_start_time = 0.0
 
     print("[RUNSCRIPT] run() started. Press 'q' to quit.")
 
@@ -97,59 +170,58 @@ def run():
             if not ret:
                 break
 
-            frame_buffer.append(frame.copy())
+            buffered_frame = _resize_for_buffer(frame)
+            frame_buffer.append(buffered_frame)
 
-            # If currently capturing post-violation frames
-            if recording_frames_remaining > 0:
-                recording_buffer.append(frame.copy())
-                recording_frames_remaining -= 1
-                
-                # Print buffering progress to guide the user
-                if recording_frames_remaining % 15 == 0 or recording_frames_remaining == 0:
-                    print(f"[RECORDING] Capturing safety violation: {recording_frames_remaining} frames remaining in buffer...")
-                    
-                if recording_frames_remaining == 0:
-                    # Finished capturing frames; start background thread to write/save/transcribe
-                    frame_size = (frame.shape[1], frame.shape[0])
-                    save_thread = threading.Thread(
-                        target=save_alert_and_process,
-                        args=(
-                            recording_buffer, fps, frame_size, VIDEO_DIR, recording_violations
-                        )
-                    )
-                    save_thread.daemon = True
-                    save_thread.start()
-                    recording_buffer = None
-                    recording_violations = None
-
-            results = model(frame)
+            results = model(frame, conf=CONF_THRESHOLD, verbose=False)
             detected_violations = set()
 
             for box in results[0].boxes:
                 cls_id = int(box.cls[0])
                 label = model.names[cls_id]
-                if label in ["NO-Hardhat", "NO-Safety Vest", "NO-Mask"]:
+                if label in VIOLATION_CLASSES:
                     detected_violations.add(label)
 
-            is_recording = (recording_frames_remaining > 0)
+            if recording_buffer is not None:
+                recording_buffer.append(buffered_frame)
+                recording_violations.update(detected_violations)
+                elapsed_post = time.monotonic() - recording_start_time
+                if elapsed_post >= POST_ROLL_SECONDS:
+                    total_duration = PRE_ROLL_SECONDS + elapsed_post
+                    clip_fps = _sanitize_fps(len(recording_buffer) / max(total_duration, 0.5))
+                    frame_size = (recording_buffer[0].shape[1], recording_buffer[0].shape[0])
+                    alert_queue.put((
+                        recording_buffer,
+                        clip_fps,
+                        frame_size,
+                        VIDEO_DIR,
+                        set(recording_violations),
+                        total_duration,
+                    ))
+                    recording_buffer = None
+                    recording_violations = set()
+            else:
+                if detected_violations:
+                    consecutive_violation_frames += 1
+                else:
+                    consecutive_violation_frames = 0
 
-            if detected_violations and not is_recording:
-                now = time.time()
-                if now - last_alert_time > cooldown:
+                now = time.monotonic()
+                if (
+                    consecutive_violation_frames >= CONSECUTIVE_FRAMES_REQUIRED
+                    and (now - last_alert_time) > COOLDOWN_SECONDS
+                ):
                     last_alert_time = now
-                    print(
-                        f"[ALERT] Violations detected. Buffering post-violation frames in main loop...")
+                    consecutive_violation_frames = 0
+                    print("[ALERT] Violations detected. Buffering post-violation frames in main loop...")
 
-                    # Preload the VLM in the background while capturing
                     from alerts.scripts.transcript import preload_vlm_async
                     preload_vlm_async()
 
-                    # Initialize recording buffer with pre-roll frames
                     recording_buffer = list(frame_buffer)
-                    recording_frames_remaining = int(fps * 8)
-                    recording_violations = detected_violations
+                    recording_violations = set(detected_violations)
+                    recording_start_time = time.monotonic()
 
-            # This live preview will now run smoothly without any pausing
             annotated_frame = results[0].plot()
             cv2.imshow("YOLOv11 Detection", annotated_frame)
 
@@ -162,13 +234,30 @@ def run():
         cap.release()
         cv2.destroyAllWindows()
 
-        # Check if there is an unfinished recording in progress
-        if recording_buffer is not None and len(recording_buffer) > 0:
-            print(f"[SHUTDOWN] Finalizing active recording of {len(recording_buffer)} frames...")
+        if recording_buffer:
+            print(f"[SHUTDOWN] Queueing active recording of {len(recording_buffer)} frames...")
+            elapsed = max(time.monotonic() - recording_start_time, 0.1)
+            total_duration = PRE_ROLL_SECONDS + elapsed
+            clip_fps = _sanitize_fps(len(recording_buffer) / total_duration)
             frame_size = (recording_buffer[0].shape[1], recording_buffer[0].shape[0])
-            # Call synchronously so the script does not terminate before saving is complete
-            save_alert_and_process(recording_buffer, fps, frame_size, VIDEO_DIR, recording_violations)
+            alert_queue.put((
+                recording_buffer,
+                clip_fps,
+                frame_size,
+                VIDEO_DIR,
+                set(recording_violations),
+                total_duration,
+            ))
+
+        print("[SHUTDOWN] Waiting for queued alerts and SmolVLM transcripts to finish...")
+        alert_queue.put(None)
+        worker_thread.join()
+        print("[SHUTDOWN] All queued alerts processed cleanly.")
 
 
 if __name__ == "__main__":
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    django_dir = os.path.dirname(os.path.dirname(current_dir))
+    if django_dir not in sys.path:
+        sys.path.insert(0, django_dir)
     run()
