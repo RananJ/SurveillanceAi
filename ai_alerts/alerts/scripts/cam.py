@@ -135,6 +135,12 @@ def run():
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "alertsite.settings")
     django.setup()
 
+    global CAMERA_ID, CONF_THRESHOLD, CONSECUTIVE_FRAMES_REQUIRED, MAX_BUFFER_WIDTH
+    CAMERA_ID = os.environ.get("SURVEILLANCE_CAMERA_ID", "Camera_1")
+    CONF_THRESHOLD = float(os.environ.get("YOLO_CONF_THRESHOLD", "0.35"))
+    CONSECUTIVE_FRAMES_REQUIRED = int(os.environ.get("VIOLATION_CONSECUTIVE_FRAMES", "2"))
+    MAX_BUFFER_WIDTH = int(os.environ.get("MAX_BUFFER_WIDTH", "1280"))
+
     MODEL_PATH = os.path.join(project_root, "ai_alerts", "models", "best.pt")
     print(f"[RUNSCRIPT] Loading YOLO model from: {MODEL_PATH}")
     model = YOLO(MODEL_PATH)

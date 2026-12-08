@@ -168,7 +168,7 @@ Copy `.env.example` to `.env` in the repository root and update `DJANGO_SECRET_K
 
 ### 5. Install Python Dependencies
 
-Ensure Python 3.10+ is installed. With the virtual environment activated:
+Ensure Python 3.12+ is installed. With the virtual environment activated:
 
 ```bash
 pip install -r requirements.txt
@@ -213,6 +213,16 @@ python manage.py runserver
 ```
 
 Navigate to `http://127.0.0.1:8000/` in your web browser to access the management dashboard.
+
+### 3. Reconcile Media Files (Optional Maintenance)
+
+To audit database `Alert` records against files in `ai_alerts/violations/` (and optionally remove unreferenced orphan files):
+
+```bash
+cd ai_alerts
+python manage.py reconcile_media
+python manage.py reconcile_media --delete-orphans
+```
 
 ---
 
