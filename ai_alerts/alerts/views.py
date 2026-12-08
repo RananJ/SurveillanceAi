@@ -1,7 +1,7 @@
 # alerts/views.py
 
 from django.shortcuts import render
-from rest_framework import viewsets
+from rest_framework import permissions, viewsets
 from .serializers import AlertSerializer, TranscriptSerializer
 from .models import Alert, Transcript
 import logging
@@ -17,6 +17,7 @@ class AlertViewSet(viewsets.ModelViewSet):
     This is now the single source of truth for all API logic.
     It handles creating, listing, retrieving, updating, and deleting alerts.
     """
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
     queryset = (
         Alert.objects
         .prefetch_related("transcript_set")
@@ -38,5 +39,6 @@ def dashboard(request):
 
 
 class TranscriptViewSet(viewsets.ModelViewSet):
+    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
     queryset = Transcript.objects.all()
     serializer_class = TranscriptSerializer

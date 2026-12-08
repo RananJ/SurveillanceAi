@@ -48,10 +48,17 @@ document.addEventListener("DOMContentLoaded", function () {
 
       const timestamp = new Date(alert.timestamp).toLocaleString();
 
-      item.innerHTML = `
-                <p><strong>${alert.violations}</strong></p>
-                <span class="timestamp">${timestamp}</span>
-            `;
+      const titleParagraph = document.createElement("p");
+      const titleStrong = document.createElement("strong");
+      titleStrong.textContent = alert.violations || "Safety Violation";
+      titleParagraph.appendChild(titleStrong);
+
+      const timeSpan = document.createElement("span");
+      timeSpan.className = "timestamp";
+      timeSpan.textContent = timestamp;
+
+      item.appendChild(titleParagraph);
+      item.appendChild(timeSpan);
 
       item.addEventListener("click", () => {
         // --- DEBUGGING LINE 2 ---
