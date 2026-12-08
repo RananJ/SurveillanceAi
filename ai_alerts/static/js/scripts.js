@@ -1,30 +1,43 @@
 document.addEventListener("DOMContentLoaded", function () {
-  // API Endpoints
   const ALERTS_API_URL = "/api/alerts/";
-  const TRANSCRIPTS_API_URL = "/api/transcripts/";
+  const POLL_INTERVAL_MS = 10000;
 
-  // Get references to DOM elements
   const alertsContainer = document.getElementById("alerts-container");
+  const searchInput = document.getElementById("search-input");
   const detailPlaceholder = document.getElementById("detail-placeholder");
   const detailContent = document.getElementById("detail-content");
   const videoPlayer = document.getElementById("video-player");
+  const videoUnavailable = document.getElementById("video-unavailable");
   const detailTimestamp = document.getElementById("detail-timestamp");
   const detailCamera = document.getElementById("detail-camera");
   const detailViolations = document.getElementById("detail-violations");
   const detailSummary = document.getElementById("detail-summary");
 
-  // Load and display data when the page is ready
+  let selectedAlertId = null;
+  let searchDebounce = null;
+
   loadData();
+  setInterval(loadData, POLL_INTERVAL_MS);
+
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      clearTimeout(searchDebounce);
+      searchDebounce = setTimeout(loadData, 250);
+    });
+  }
 
   async function loadData() {
     try {
-      const alertsResponse = await fetch(ALERTS_API_URL);
-      const alerts = await alertsResponse.json();
-
-      // --- DEBUGGING LINE 1 ---
-      // Let's see if the alerts loaded correctly with nested summaries.
-      console.log("Alerts data loaded:", alerts);
-
+      const query = searchInput ? searchInput.value.trim() : "";
+      const url = query
+        ? `${ALERTS_API_URL}?q=${encodeURIComponent(query)}`
+        : ALERTS_API_URL;
+      const alertsResponse = await fetch(url);
+      if (!alertsResponse.ok) {
+        throw new Error(`HTTP ${alertsResponse.status}`);
+      }
+      const payload = await alertsResponse.json();
+      const alerts = Array.isArray(payload) ? payload : payload.results || [];
       populateAlertFeed(alerts);
     } catch (error) {
       console.error("Failed to load data:", error);
@@ -45,6 +58,9 @@ document.addEventListener("DOMContentLoaded", function () {
       const item = document.createElement("div");
       item.className = "alert-item";
       item.dataset.alertId = alert.id;
+      if (selectedAlertId === alert.id) {
+        item.classList.add("selected");
+      }
 
       const timestamp = new Date(alert.timestamp).toLocaleString();
 
@@ -61,10 +77,7 @@ document.addEventListener("DOMContentLoaded", function () {
       item.appendChild(timeSpan);
 
       item.addEventListener("click", () => {
-        // --- DEBUGGING LINE 2 ---
-        // This will show us the exact data for the item you clicked.
-        console.log("Clicked alert object:", alert);
-
+        selectedAlertId = alert.id;
         displayAlertDetails(alert);
         document
           .querySelectorAll(".alert-item")
@@ -80,10 +93,25 @@ document.addEventListener("DOMContentLoaded", function () {
     detailPlaceholder.classList.add("hidden");
     detailContent.classList.remove("hidden");
 
-    videoPlayer.src = alert.video_url;
+    if (alert.video_url) {
+      videoPlayer.classList.remove("hidden");
+      if (videoUnavailable) {
+        videoUnavailable.classList.add("hidden");
+      }
+      videoPlayer.src = alert.video_url;
+    } else {
+      videoPlayer.pause();
+      videoPlayer.removeAttribute("src");
+      videoPlayer.load();
+      videoPlayer.classList.add("hidden");
+      if (videoUnavailable) {
+        videoUnavailable.classList.remove("hidden");
+      }
+    }
+
     detailTimestamp.textContent = new Date(alert.timestamp).toLocaleString();
-    detailCamera.textContent = alert.camera_id;
-    detailViolations.textContent = alert.violations;
-    detailSummary.textContent = alert.summary;
+    detailCamera.textContent = alert.camera_id || "Unknown";
+    detailViolations.textContent = alert.violations || "None";
+    detailSummary.textContent = alert.summary || "No summary available.";
   }
 });

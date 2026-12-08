@@ -1,5 +1,6 @@
 # alerts/views.py
 
+from django.db.models import Q
 from django.shortcuts import render
 from rest_framework import permissions, viewsets
 from .serializers import AlertSerializer, TranscriptSerializer
@@ -18,12 +19,30 @@ class AlertViewSet(viewsets.ModelViewSet):
     It handles creating, listing, retrieving, updating, and deleting alerts.
     """
     permission_classes = [permissions.IsAuthenticatedOrReadOnly]
-    queryset = (
-        Alert.objects
-        .prefetch_related("transcript_set")
-        .order_by("-timestamp")
-    )
     serializer_class = AlertSerializer
+
+    def get_queryset(self):
+        queryset = (
+            Alert.objects
+            .prefetch_related("transcript_set")
+            .order_by("-timestamp")
+        )
+        params = self.request.query_params
+        q = params.get("q", "").strip()
+        camera = params.get("camera", "").strip()
+        violation = params.get("violation", "").strip()
+
+        if q:
+            queryset = queryset.filter(
+                Q(violations__icontains=q)
+                | Q(camera_id__icontains=q)
+                | Q(transcript__summary__icontains=q)
+            ).distinct()
+        if camera:
+            queryset = queryset.filter(camera_id__icontains=camera)
+        if violation:
+            queryset = queryset.filter(violations__icontains=violation)
+        return queryset
 
     # Optional: Override the create method to add logging
     def perform_create(self, serializer):
